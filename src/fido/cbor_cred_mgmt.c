@@ -65,12 +65,16 @@ int cbor_cred_mgmt(const uint8_t *data, size_t len) {
     CborByteString pinUvAuthParam = { 0 }, rpIdHash = { 0 };
     PublicKeyCredentialDescriptor credentialId = { 0 };
     PublicKeyCredentialUserEntity user = { 0 };
+    Credential cred = { 0 };
     CredentialRp rp_record = { 0 };
     size_t resp_size = 0;
     CborEncoder encoder, mapEncoder, mapEncoder2;
     uint8_t *raw_subpara = NULL;
     size_t raw_subpara_len = 0;
     bool asserted = false, pinUvAuthProtocol_present = false;
+#ifdef ENABLE_PQC
+    fido_mldsa_keypair_t mldsa_keypair = {0};
+#endif
 
     CBOR_CHECK(cbor_parser_init(data, len, 0, &parser, &map));
     uint64_t val_c = 1;
@@ -281,7 +285,6 @@ int cbor_cred_mgmt(const uint8_t *data, size_t len) {
             rpIdHash = rpIdHashx;
         }
         file_t *cred_ef = NULL;
-        Credential cred = { 0 };
         bool cred_loaded = false;
         uint16_t skip = 0;
         uint16_t scan_start = subcommand == 0x05 ? cred_scan_slot : 0;
@@ -345,7 +348,17 @@ int cbor_cred_mgmt(const uint8_t *data, size_t len) {
         }
         mbedtls_ecp_keypair key;
         mbedtls_ecp_keypair_init(&key);
-        if (!use_cached_public_key && fido_load_key((int)cred.curve, key_seed, &key) != 0) {
+#ifdef ENABLE_PQC
+        bool use_mldsa_key = !use_cached_public_key && fido_is_mldsa_alg((int)cred.alg);
+        if (use_mldsa_key && fido_mldsa_keypair((int)cred.alg, key_seed, key_seed_len, &mldsa_keypair) != 0) {
+            credential_free(&cred);
+            mbedtls_ecp_keypair_free(&key);
+            CBOR_ERROR(CTAP2_ERR_NOT_ALLOWED);
+        }
+#else
+        bool use_mldsa_key = false;
+#endif
+        if (!use_cached_public_key && !use_mldsa_key && fido_load_key((int)cred.curve, key_seed, &key) != 0) {
             credential_free(&cred);
             mbedtls_ecp_keypair_free(&key);
             CBOR_ERROR(CTAP2_ERR_NOT_ALLOWED);
@@ -409,6 +422,11 @@ int cbor_cred_mgmt(const uint8_t *data, size_t len) {
         if (use_cached_public_key) {
             CBOR_CHECK(COSE_cached_key(cached_public_key, cached_public_key_len, &mapEncoder, &mapEncoder2));
         }
+#ifdef ENABLE_PQC
+        else if (use_mldsa_key) {
+            CBOR_CHECK(COSE_mldsa_key((int)cred.alg, mldsa_keypair.public_key, mldsa_keypair.public_key_len, &mapEncoder, &mapEncoder2));
+        }
+#endif
         else {
             CBOR_CHECK(COSE_key(&key, (int)cred.alg, &mapEncoder, &mapEncoder2));
         }
@@ -502,7 +520,6 @@ int cbor_cred_mgmt(const uint8_t *data, size_t len) {
         for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; i++) {
             file_t *ef = file_search((uint16_t)(EF_CRED + i));
             if (file_has_data(ef) && credential_resident_matches_id(ef, credentialId.id.data, credentialId.id.len)) {
-                Credential cred = { 0 };
                 uint8_t rp_id_hash[RP_ID_HASH_LEN];
                 if (credential_resident_rp_id_hash(ef, rp_id_hash) != PICOKEYS_OK || credential_load_resident(ef, rp_id_hash, &cred) != 0) {
                     CBOR_ERROR(CTAP2_ERR_NOT_ALLOWED);
@@ -541,6 +558,10 @@ int cbor_cred_mgmt(const uint8_t *data, size_t len) {
     CBOR_CHECK(cbor_encoder_close_container(&encoder, &mapEncoder));
     resp_size = cbor_encoder_get_buffer_size(&encoder, ctap_resp->init.data + 1);
 err:
+#ifdef ENABLE_PQC
+    fido_mldsa_keypair_free(&mldsa_keypair);
+#endif
+    credential_free(&cred);
     credential_rp_free(&rp_record);
     CBOR_FREE_BYTE_STRING(pinUvAuthParam);
 
